@@ -122,6 +122,7 @@ class SystemDesklet extends Desklet.Desklet {
         this._small = [0, 0];   // 縮回時的 [寬, 高]
         this._expanded = false;
         this._timeline = null;  // 元件正在移動時的計時器
+        this._closing = false;  // 正在縮回
         this._home = null;      // 放大時為了不超出螢幕而移動前的位置
         this._views = {};       // 兩頁各自要更新的元件
 
@@ -631,7 +632,7 @@ class SystemDesklet extends Desklet.Desklet {
         put(view.memoryNote, `共 ${formatBytes(now.total, 1024)}` + (now.swap ? ` · 置換空間用了 ${formatBytes(now.swap, 1024)}` : ""));
         put(view.heatNote, now.heat ? stats("heat", n => `${Math.round(n)}°C`) : "找不到溫度感測器");
         put(view.networkNote, known ? `最高 ↓ ${speed(Math.max(...this._history.map(p => p.down)))} · ↑ ${speed(Math.max(...this._history.map(p => p.up)))}` : " ");
-        if (!this._programs || this._timeline) return;     // 放大的動畫播完再出現
+        if (!this._programs || this._closing) return;
         this._fillRows(view.cpuRows, this._programs.cpu, value => value < 1 ? "<1%" : percent(value), 100);
         this._fillRows(view.memoryRows, this._programs.memory, value => formatBytes(value, 1024), now.total);
     }
@@ -652,7 +653,7 @@ class SystemDesklet extends Desklet.Desklet {
             // 第一次有資料：由上往下依序淡入，橫條從 0 長出來
             for (const actor of [name, value, track]) {
                 actor._shown = !!item;
-                if (isNew) actor.translation_y = this._px(10);
+                if (isNew) actor.set({ opacity: 0, translation_y: this._px(10) });      // 也停掉放大時的動畫
                 this._ease(actor, { opacity: item ? 255 : 0, translation_y: 0 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
             }
             if (!isNew) return;
@@ -730,6 +731,7 @@ class SystemDesklet extends Desklet.Desklet {
     // from 和 to 是整張卡片的 [縮放, 水平位移, 垂直位移]，相對於放大後的大小和位置
     _animate(oldPage, newPage, from, to, done) {
         const actor = this.actor, opening = newPage === this._detail;
+        this._closing = !opening;
         // 小卡片跟著放大，這樣一開始和縮回的最後都和原本的畫面完全重疊
         this._frame.set_scale(this._expandedZoom, this._expandedZoom);
         // 小卡片可以半透明，放大後不行，所以墊一層會淡入淡出的底色

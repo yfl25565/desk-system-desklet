@@ -62,28 +62,30 @@ def sample(names):
     return found
 
 
-def top(group):
-    ranked = sorted(group.items(), key=lambda item: -item[1])[:TOP]
-    return [{"name": name, "value": value} for name, value in ranked if value > 0]
+def top(group, total):
+    """一樣多的時候，看 total 誰比較多"""
+    ranked = sorted(group.items(), key=lambda item: (-item[1], -total[item[0]]))[:TOP]
+    return [{"name": name, "value": value} for name, value in ranked]
 
 
 def main():
     interval = max(1.0, float(sys.argv[1]))
     names = {}
     before, ticks = sample(names), total_ticks()
-    wait = 0.5      # 第一次快一點出來
+    wait = 0.2      # 第一次快一點出來
     while True:
         time.sleep(wait)
         wait = interval
         now, now_ticks = sample(names), total_ticks()
-        cpu, memory = {}, {}
+        cpu, memory, total = {}, {}, {}
         for key, (name, used, size) in now.items():
             old = before.get(key)
             cpu[name] = cpu.get(name, 0) + (used - old[1] if old else 0)
             memory[name] = memory.get(name, 0) + size
+            total[name] = total.get(name, 0) + used
         elapsed = max(1, now_ticks - ticks)
         cpu = {name: used / elapsed * 100 for name, used in cpu.items()}
-        print(json.dumps({"cpu": top(cpu), "memory": top(memory)}, ensure_ascii=False), flush=True)
+        print(json.dumps({"cpu": top(cpu, total), "memory": top(memory, total)}, ensure_ascii=False), flush=True)
         before, ticks = now, now_ticks
 
 
