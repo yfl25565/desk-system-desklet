@@ -99,6 +99,15 @@ function findSensor() {
     return null;
 }
 
+// 各核心目前頻率的檔案。核心很多時平均挑 8 個，讀取才不會拖慢桌面
+function findClocks() {
+    const root = "/sys/devices/system/cpu";
+    const files = list(root).filter(name => /^cpu\d+$/.test(name)).sort((a, b) => a.slice(3) - b.slice(3))
+        .map(name => `${root}/${name}/cpufreq/scaling_cur_freq`).filter(path => Number(read(path)) > 0);
+    const step = Math.max(1, files.length / 8);
+    return files.filter((_, i) => Math.floor(i / step) !== Math.floor((i - 1) / step));
+}
+
 // 電腦本身的電池，不含滑鼠之類的周邊
 function findBatteries() {
     const root = "/sys/class/power_supply";
@@ -116,6 +125,7 @@ class SystemDesklet extends Desklet.Desklet {
         this._disk = null;
         this._diskAt = 0;
         this._sensor = findSensor();
+        this._clocks = findClocks();
         this._batteries = findBatteries();
         this._battery = null;
         this._batteryAt = 0;
@@ -215,6 +225,9 @@ class SystemDesklet extends Desklet.Desklet {
         now.memory = now.used / now.total * 100;
         now.swap = (memory.SwapTotal || 0) - (memory.SwapFree || 0);
         now.heat = this._sensor ? Number(read(this._sensor)) / 1000 || null : null;
+        // 停用的核心讀不到，不算
+        const clocks = this._clocks.map(path => Number(read(path)) / 1e6).filter(ghz => ghz > 0);
+        now.ghz = clocks.length ? clocks.reduce((sum, n) => sum + n, 0) / clocks.length : null;
         now.uptime = parseFloat(read("/proc/uptime"));
 
         const last = this._last;
@@ -702,7 +715,8 @@ class SystemDesklet extends Desklet.Desklet {
             setText(label, (alert ? "⚠ " : "") + text);
         };
         put(view.uptime, `開機 ${formatDuration(now.uptime || 0)}`);
-        put(view.cpu, known ? `${Math.round(now.cpu)}%` : "—");
+        const clock = now.ghz ? (large ? `${now.ghz.toFixed(2)} GHz　` : `${now.ghz.toFixed(1)}GHz `) : "";
+        put(view.cpu, known ? `${clock}${Math.round(now.cpu)}%` : "—");
         put(view.memory, large ? `${formatBytes(now.used, 1024)}　${Math.round(now.memory)}%` : `${Math.round(now.memory)}%`, now.memory >= 90);
         put(view.heat, now.heat ? `${Math.round(now.heat)}°C` : "—", !!now.heat && now.heat >= this.hot);
         const speed = n => large ? formatBytes(n) + "/s" : formatBytes(n).replace(" ", "").replace(/B$/, "");
