@@ -717,7 +717,9 @@ class SystemDesklet extends Desklet.Desklet {
         put(view.uptime, `開機 ${formatDuration(now.uptime || 0)}`);
         const clock = now.ghz ? (large ? `${now.ghz.toFixed(2)} GHz　` : `${now.ghz.toFixed(1)}GHz `) : "";
         put(view.cpu, known ? `${clock}${Math.round(now.cpu)}%` : "—");
-        put(view.memory, large ? `${formatBytes(now.used, 1024)}　${Math.round(now.memory)}%` : `${Math.round(now.memory)}%`, now.memory >= 90);
+        const used = formatBytes(now.used, 1024), full = now.memory >= 90, share = `${Math.round(now.memory)}%`;
+        // 小卡片多了警示符號就放不下百分比
+        put(view.memory, large ? `${used}　${share}` : used.replace(" ", "") + (full ? "" : ` ${share}`), full);
         put(view.heat, now.heat ? `${Math.round(now.heat)}°C` : "—", !!now.heat && now.heat >= this.hot);
         const speed = n => large ? formatBytes(n) + "/s" : formatBytes(n).replace(" ", "").replace(/B$/, "");
         put(view.network, known ? `↓ ${speed(now.down)}${large ? "　" : " "}↑ ${speed(now.up)}` : "—");
