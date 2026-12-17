@@ -1,0 +1,746 @@
+const ByteArray = imports.byteArray;
+const Clutter = imports.gi.Clutter;
+const Gio = imports.gi.Gio;
+const GLib = imports.gi.GLib;
+const Graphene = imports.gi.Graphene;
+const Meta = imports.gi.Meta;
+const St = imports.gi.St;
+const Desklet = imports.ui.desklet;
+const DeskletManager = imports.ui.deskletManager;
+const Main = imports.ui.main;
+const Settings = imports.ui.settings;
+
+const WIDTH = 270;
+const PADDING = 14;
+const ZOOM = 2;         // 點一下放大幾倍
+const GRID = 10;        // 組件寬高進位到這個的倍數，方便排版
+const POINTS = 60;      // 曲線上有幾個點
+const ROWS = 5;         // 程式排行列幾個，和 procs.py 一致
+const DISK_INTERVAL = 30;   // 磁碟空間幾秒查一次
+const MOVE = 450;       // 元件移動的動畫長度（毫秒）
+const STAGGER = 220;    // 依序出現的元件，最後一個比第一個晚多久（毫秒）
+const INK = "#efefef";
+const INK_2 = "#9c9c9c";
+const LINE = "#383838";
+const ALERT = "#fbb315";        // 只用於警示
+// 填色與同色系的暗色軌道
+const CPU = ["#338ced", "#1d3350"];
+const MEMORY = ["#9887ef", "#2e2a45"];
+const HEAT = ["#e0703a", "#4a2a1a"];
+const NETWORK = ["#00a888", "#0d4036"];
+const DISK = ["#9c9c9c", "#333333"];
+
+function read(path) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        return ok ? ByteArray.toString(bytes) : "";
+    } catch (e) {
+        return "";
+    }
+}
+
+function list(path) {
+    const names = [];
+    try {
+        const dir = GLib.Dir.open(path, 0);
+        for (let name; (name = dir.read_name());) names.push(name);
+        dir.close();
+    } catch (e) {
+        // 沒有這個資料夾
+    }
+    return names;
+}
+
+// 1234567 -> "1.2 MB"
+function formatBytes(n, base = 1000) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (n >= base && i < units.length - 1) {
+        n /= base;
+        i++;
+    }
+    return `${i >= 2 && n < 100 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+}
+
+function formatUptime(seconds) {
+    const minutes = Math.floor(seconds / 60);
+    const d = Math.floor(minutes / 1440), h = Math.floor(minutes % 1440 / 60), m = minutes % 60;
+    if (d) return `${d} 天 ${h} 小時`;
+    if (h) return `${h} 小時 ${m} 分`;
+    return `${m} 分`;
+}
+
+// 量過大小的文字換內容後，寬度會停在舊的長度，要另外請它重新排版
+function setText(label, text) {
+    if (label.get_text() === text) return;
+    label.set_text(text);
+    label.clutter_text.queue_relayout();
+}
+
+// 找 CPU 的溫度感測器。各種電腦的名稱不一樣，由最準的開始找
+function findSensor() {
+    const root = "/sys/class/hwmon", chips = {};
+    for (const dir of list(root)) chips[read(`${root}/${dir}/name`).trim()] = `${root}/${dir}`;
+    const wanted = { coretemp: /^Package/, k10temp: /^T(die|ctl)/, zenpower: /^T(die|ctl)/, thinkpad: /^CPU/, cpu_thermal: /./, acpitz: /./ };
+    for (const chip in wanted) {
+        if (!chips[chip]) continue;
+        const files = list(chips[chip]).filter(name => /^temp\d+_input$/.test(name)).sort();
+        const match = files.find(name => wanted[chip].test(read(`${chips[chip]}/${name.replace("input", "label")}`).trim()));
+        const file = match || files[0];
+        if (file && Number(read(`${chips[chip]}/${file}`)) > 0) return `${chips[chip]}/${file}`;
+    }
+    return null;
+}
+
+class SystemDesklet extends Desklet.Desklet {
+    constructor(metadata, deskletId) {
+        super(metadata, deskletId);
+        this._timer = 0;
+        this._history = [];     // 最近幾次的 {cpu, memory, heat, down, up}
+        this._now = {};         // 最新的數字
+        this._last = null;      // 上一次的累計值，用來算速度
+        this._disk = null;
+        this._diskAt = 0;
+        this._sensor = findSensor();
+        this._proc = null;      // 放大時才執行的 procs.py
+        this._programs = null;  // 它最新的結果
+        this._zoom = 1;         // 正在畫的內容要放大幾倍
+        this._small = [0, 0];   // 縮回時的 [寬, 高]
+        this._expanded = false;
+        this._timeline = null;  // 元件正在移動時的計時器
+        this._home = null;      // 放大時為了不超出螢幕而移動前的位置
+        this._views = {};       // 兩頁各自要更新的元件
+
+        this.settings = new Settings.DeskletSettings(this, metadata.uuid, deskletId);
+        this.settings.bind("interval", "interval", () => this._restart());
+        this.settings.bind("hot", "hot", () => this._update());
+        this.settings.bind("scale", "scale", () => this._build());
+        this.settings.bind("opacity", "opacity", () => this._build());
+
+        this.setHeader("系統狀態");
+        this._stack = new St.Widget({ layout_manager: new Clutter.FixedLayout() });
+        this._backdrop = new St.Widget({ visible: false });
+        this._frame = new St.BoxLayout({ vertical: true });                     // 小卡片
+        this._detail = new St.BoxLayout({ vertical: true, visible: false });    // 放大頁
+        for (const layer of [this._backdrop, this._frame, this._detail]) this._stack.add_actor(layer);
+        this.setContent(this._stack);
+    }
+
+    on_desklet_added_to_desktop() {
+        // Cinnamon 重新載入後不會馬上接收點擊，要主動請它更新
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            DeskletManager.mouseTrackEnabled = -1;
+            DeskletManager.checkMouseTracking();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._build();
+        this._restart();
+    }
+
+    on_desklet_removed() {
+        this._removed = true;
+        if (this._timer) GLib.source_remove(this._timer);
+        this._timer = 0;
+        this._stopMotion();
+        this._stopPrograms();
+        this.actor.remove_all_transitions();
+        this._goHome();
+        // 重新載入時，新組件會比這裡先登記好設定；finalize 會把它一起刪掉，所以要放回去
+        const registered = Main.settingsManager.uuids[this.metadata.uuid];
+        const current = registered[this.settings.instanceId];
+        this.settings.finalize();
+        if (current !== this.settings) registered[this.settings.instanceId] = current;
+    }
+
+    on_desklet_clicked() {
+        if (this._timeline) return;
+        if (this._expanded) this._collapse();
+        else this._expand();
+    }
+
+    // ---- 資料 ----
+
+    _restart() {
+        if (this._removed) return;
+        if (this._timer) GLib.source_remove(this._timer);
+        this._history = [];     // 間隔變了，舊的點就對不上時間
+        this._sample();
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this.interval, () => {
+            this._sample();
+            return GLib.SOURCE_CONTINUE;
+        });
+        if (this._proc) this._startPrograms();
+    }
+
+    _sample() {
+        const now = this._now, time = GLib.get_monotonic_time() / 1e6;
+        const cpu = read("/proc/stat").split("\n", 1)[0].trim().split(/\s+/).slice(1, 9).map(Number);
+        const counters = { time, busy: 0, all: cpu.reduce((sum, n) => sum + n, 0), down: 0, up: 0 };
+        counters.busy = counters.all - cpu[3] - cpu[4];     // 扣掉閒置和等硬碟
+
+        // 只算真的網路卡，VPN 和虛擬網路的流量最後也會經過它們
+        for (const line of read("/proc/net/dev").split("\n").slice(2)) {
+            const [name, rest] = line.split(":");
+            if (!rest || !GLib.file_test(`/sys/class/net/${name.trim()}/device`, GLib.FileTest.EXISTS)) continue;
+            const fields = rest.trim().split(/\s+/).map(Number);
+            counters.down += fields[0];
+            counters.up += fields[8];
+        }
+
+        const memory = {};
+        for (const match of read("/proc/meminfo").matchAll(/^(\w+):\s+(\d+)/gm)) memory[match[1]] = match[2] * 1024;
+        now.total = memory.MemTotal || 1;
+        now.used = now.total - (memory.MemAvailable || 0);
+        now.memory = now.used / now.total * 100;
+        now.swap = (memory.SwapTotal || 0) - (memory.SwapFree || 0);
+        now.heat = this._sensor ? Number(read(this._sensor)) / 1000 || null : null;
+        now.uptime = parseFloat(read("/proc/uptime"));
+
+        const last = this._last;
+        this._last = counters;
+        if (last && time > last.time && counters.all > last.all) {
+            now.cpu = Math.max(0, Math.min(100, (counters.busy - last.busy) / (counters.all - last.all) * 100));
+            // 網路卡拔掉時累計值會變小
+            now.down = Math.max(0, counters.down - last.down) / (time - last.time);
+            now.up = Math.max(0, counters.up - last.up) / (time - last.time);
+            this._history.push({ cpu: now.cpu, memory: now.memory, heat: now.heat, down: now.down, up: now.up });
+            if (this._history.length > POINTS) this._history.shift();
+        }
+        if (time - this._diskAt >= DISK_INTERVAL || !this._disk) this._readDisk(time);
+        this._update();
+    }
+
+    _readDisk(time) {
+        this._diskAt = time;
+        const keys = ["filesystem::size", "filesystem::free", "filesystem::used"];
+        Gio.File.new_for_path("/").query_filesystem_info_async(keys.join(","), GLib.PRIORITY_DEFAULT, null, (file, result) => {
+            if (this._removed) return;
+            try {
+                const info = file.query_filesystem_info_finish(result);
+                const [size, free, used] = keys.map(key => info.get_attribute_uint64(key));
+                // 和 df 一樣，保留給系統的空間不算可用
+                this._disk = { size, free, used, percent: used / Math.max(1, used + free) * 100 };
+                this._update();
+            } catch (e) {
+                global.logError("desk-system: " + e.message);
+            }
+        });
+    }
+
+    _startPrograms() {
+        this._stopPrograms();
+        try {
+            this._proc = Gio.Subprocess.new(["python3", this.metadata.path + "/procs.py", String(this.interval)],
+                Gio.SubprocessFlags.STDOUT_PIPE);
+        } catch (e) {
+            global.logError(e);
+            return;
+        }
+        const proc = this._proc, stream = new Gio.DataInputStream({ base_stream: proc.get_stdout_pipe() });
+        const next = () => stream.read_line_async(GLib.PRIORITY_DEFAULT, null, (source, result) => {
+            if (this._proc !== proc) return;
+            try {
+                const [line] = source.read_line_finish_utf8(result);
+                if (line === null) return;
+                this._programs = JSON.parse(line);
+                this._update();
+                next();
+            } catch (e) {
+                global.logError("desk-system: " + e.message);
+            }
+        });
+        next();
+    }
+
+    _stopPrograms() {
+        const proc = this._proc;
+        this._proc = null;
+        this._programs = null;
+        if (proc) proc.force_exit();
+    }
+
+    // ---- 畫面 ----
+
+    _px(n) {
+        return Math.round(n * this.scale * this._zoom);
+    }
+
+    _label(text, size, color = INK, extra = "") {
+        return new St.Label({
+            text,
+            y_align: Clutter.ActorAlign.CENTER,
+            style: `font-size: ${this._px(size)}px; color: ${color}; ${extra}`,
+        });
+    }
+
+    // 左右兩端對齊的一列
+    _row(left, right, marginTop = 0) {
+        const row = new St.BoxLayout({ style: `margin-top: ${this._px(marginTop)}px;` });
+        row.add(left, { expand: true, x_fill: false, x_align: St.Align.START });
+        row.add(right, { expand: false, x_align: St.Align.END });
+        return row;
+    }
+
+    // 前面帶色點的標題
+    _dotLabel(text, color, size, key) {
+        const box = new St.BoxLayout(), dot = this._px(8);
+        box.add(this._tag(new St.Bin({
+            style: `width: ${dot}px; height: ${dot}px; border-radius: ${dot / 2}px;` +
+                `background-color: ${color}; margin-right: ${this._px(6)}px;`,
+        }), "box", `${key}:dot`), { y_fill: false, y_align: St.Align.MIDDLE });
+        box.add_actor(this._tag(this._label(text, size), "text", `${key}:name`));
+        return box;
+    }
+
+    _bar(width, height, colors, marginTop, key) {
+        const radius = `border-radius: ${Math.floor(height / 2)}px;`;
+        const track = new St.BoxLayout({
+            style: `margin-top: ${marginTop}px; width: ${width}px; height: ${height}px; background-color: ${colors[1]}; ${radius}`,
+        });
+        const fill = new St.Bin();
+        fill._style = `height: ${height}px; background-color: ${colors[0]}; ${radius}`;
+        fill._range = [height, width];
+        fill.style = `width: ${height}px; ${fill._style}`;
+        track.add_actor(fill);
+        this._tag(track, "track", key);
+        return [track, fill];
+    }
+
+    // 數字變了，橫條就滑到新的長度
+    _setBar(fill, percent) {
+        const [least, full] = fill._range, old = fill.width * fill.scale_x;
+        const width = Math.max(least, Math.round(full * Math.min(100, percent) / 100));
+        if (fill._width === width) return;
+        const isFirst = fill._width === undefined;
+        fill._width = width;
+        fill.style = `width: ${width}px; ${fill._style}`;
+        if (isFirst || this._timeline || !fill.mapped) return;
+        fill.scale_x = old / width;
+        this._ease(fill, { scale_x: 1 });
+    }
+
+    // 曲線圖。series 是 [名稱, 顏色, 要不要填滿]
+    _chart(width, height, series, range, key) {
+        const area = new St.DrawingArea({ style: `width: ${width}px; height: ${height}px; margin-top: ${this._px(4)}px;` });
+        const stroke = Math.max(1, this._px(1.4));
+        area.connect("repaint", () => {
+            const cr = area.get_context();
+            this._draw(cr, ...area.get_surface_size(), stroke, series, range());
+            cr.$dispose();
+        });
+        return this._tag(area, "box", key);
+    }
+
+    _draw(cr, w, h, stroke, series, [low, high]) {
+        const set = (color, alpha = 1) => {
+            const [, c] = Clutter.Color.from_string(color);
+            cr.setSourceRGBA(c.red / 255, c.green / 255, c.blue / 255, alpha);
+        };
+        cr.setLineWidth(1);
+        set(LINE);
+        cr.moveTo(0, h - 0.5);
+        cr.lineTo(w, h - 0.5);
+        cr.stroke();
+        // 最新的在最右邊
+        const step = w / (POINTS - 1), top = stroke, rise = h - 1 - 2 * stroke, count = this._history.length;
+        cr.setLineWidth(stroke);
+        cr.setLineJoin(1);      // 圓角
+        for (const [name, color, filled] of series) {
+            const points = this._history.map((point, i) => [w - (count - 1 - i) * step, point[name]])
+                .filter(([, value]) => value !== null)
+                .map(([x, value]) => [x, top + rise * (1 - Math.max(0, Math.min(1, (value - low) / (high - low))))]);
+            if (points.length < 2) continue;
+            const trace = () => points.forEach(([x, y]) => cr.lineTo(x, y));
+            if (filled) {
+                trace();
+                cr.lineTo(points[points.length - 1][0], h - 1);
+                cr.lineTo(points[0][0], h - 1);
+                cr.closePath();
+                set(color, 0.22);
+                cr.fill();
+            }
+            trace();
+            set(color);
+            cr.stroke();
+        }
+    }
+
+    // 四項的 [代號, 名稱, 顏色, 曲線, 範圍]
+    _items() {
+        const percent = () => [0, 100];
+        const traffic = () => [0, Math.max(50000, ...this._history.map(point => Math.max(point.down, point.up))) * 1.05];
+        return [
+            ["cpu", "CPU", CPU, [["cpu", CPU[0], true]], percent],
+            ["memory", "記憶體", MEMORY, [["memory", MEMORY[0], true]], percent],
+            ["heat", "溫度", HEAT, [["heat", HEAT[0], true]], () => [20, 100]],
+            ["network", "網路", NETWORK, [["down", NETWORK[0], true], ["up", INK, false]], traffic],
+        ];
+    }
+
+    // 兩兩並排的四張圖
+    _grid(page, view, inner, gap, chartHeight, sizes, marginTop) {
+        const width = Math.floor((inner - gap) / 2), items = this._items();
+        for (let i = 0; i < items.length; i += 2) {
+            const line = new St.BoxLayout({ style: `margin-top: ${this._px(marginTop)}px;` });
+            for (const [key, name, colors, series, range] of items.slice(i, i + 2)) {
+                const tile = new St.BoxLayout({ vertical: true, style: `width: ${width}px;` });
+                view[key] = this._tag(this._label("—", sizes[1], INK, "font-weight: bold;"), "text", `${key}:value`);
+                // 高度固定，有沒有中文字都一樣高，左右兩張圖才會對齊
+                const row = this._row(this._dotLabel(name, colors[0], sizes[0], key), view[key]);
+                row.style = `height: ${this._px(sizes[1] * 1.5)}px;`;
+                tile.add_actor(row);
+                if (sizes[2]) {
+                    view[key + "Note"] = this._label(" ", sizes[2], INK_2, `height: ${this._px(sizes[2] * 1.5)}px;`);
+                    tile.add_actor(view[key + "Note"]);
+                }
+                const chart = this._chart(width, chartHeight, series, range, `${key}:chart`);
+                view.charts.push(chart);
+                tile.add_actor(chart);
+                line.add_actor(tile);
+                if (key === items[i][0]) line.add_actor(new St.Bin({ style: `width: ${inner - 2 * width}px;` }));
+            }
+            page.add_actor(line);
+        }
+    }
+
+    _diskRow(page, view, inner, sizes, height, marginTop) {
+        view.disk = this._tag(this._label("—", sizes[1], INK, "font-weight: bold;"), "text", "disk:value");
+        page.add_actor(this._row(this._dotLabel("磁碟", DISK[0], sizes[0], "disk"), view.disk, marginTop));
+        const [track, fill] = this._bar(inner, this._px(height), DISK, this._px(5), "disk:bar");
+        view.diskFill = fill;
+        page.add_actor(track);
+    }
+
+    _build() {
+        if (this._removed || !this._frame.get_stage()) return;      // 還沒放上桌面，量不到高度
+        if (this._expanded) this._finishCollapse();
+        const page = this._frame, view = this._views.small = { charts: [] };
+        page.destroy_all_children();
+        const padding = this._px(PADDING);
+        // 內容的寬度，讓加上左右內距後的總寬是 GRID 的倍數
+        const inner = Math.ceil((this._px(WIDTH) + 2 * padding) / GRID) * GRID - 2 * padding;
+        const setStyle = (top, bottom) => {
+            page.style = `padding: ${top}px ${padding}px ${bottom}px; border-radius: ${this._px(12)}px;` +
+                `background-color: rgba(25, 25, 25, ${this.opacity});`;
+        };
+        setStyle(padding, padding);
+        view.uptime = this._tag(this._label(" ", 11, INK_2), "text", "uptime");
+        page.add_actor(this._row(this._tag(this._label("系統狀態", 14, INK, "font-weight: bold;"), "text", "title"), view.uptime));
+        this._grid(page, view, inner, this._px(16), this._px(44), [12, 12, 0], 11);
+        this._diskRow(page, view, inner, [12, 12], 8, 12);
+        this._update();
+
+        const [, height] = page.get_preferred_height(-1);
+        const extra = Math.ceil(height / GRID) * GRID - height, top = Math.floor(extra / 2);
+        setStyle(padding + top, padding + extra - top);
+        this._small = [inner + 2 * padding, height + extra];
+        this._stack.set_size(...this._small);
+    }
+
+    _buildDetail() {
+        const page = this._detail, view = this._views.large = { charts: [] };
+        const [width, height] = this._small.map(length => Math.round(length * this._expandedZoom));
+        page.destroy_all_children();
+        page.set_size(-1, -1);      // 取消固定大小，才量得到內容的高度
+        this._zoom = this._expandedZoom / ZOOM;     // 螢幕放不下兩倍時，內容也一起縮
+        const padding = this._px(PADDING * ZOOM), inner = width - 2 * padding;
+        this._backdrop.style = `border-radius: ${this._px(12 * ZOOM)}px; background-color: rgb(25, 25, 25);`;
+        page.style = `padding: ${padding}px;`;
+
+        const right = new St.BoxLayout();
+        view.uptime = this._tag(this._label(" ", 12, INK_2), "text", "uptime");
+        right.add_actor(view.uptime);
+        right.add_actor(this._label("✕", 18, INK_2, `margin-left: ${this._px(14)}px; font-weight: bold;`));
+        page.add_actor(this._row(this._tag(this._label("系統狀態", 20, INK, "font-weight: bold;"), "text", "title"), right));
+        this._grid(page, view, inner, this._px(28), 0, [14, 17, 11], 12);
+        this._diskRow(page, view, inner, [14, 14], 10, 14);
+
+        const gap = this._px(28), half = Math.floor((inner - gap) / 2);
+        const lists = new St.BoxLayout({ style: `margin-top: ${this._px(14)}px;` });
+        view.cpuRows = this._ranking(lists, "最吃 CPU 的程式", half, CPU, "cpu");
+        lists.add_actor(new St.Bin({ style: `width: ${inner - 2 * half}px;` }));
+        view.memoryRows = this._ranking(lists, "最吃記憶體的程式", half, MEMORY, "memory");
+        page.add_actor(lists);
+
+        // 先填好內容，圖表再用掉剩下的高度
+        this._update();
+        const rest = Math.floor((height - page.get_preferred_height(width)[1]) / 2);
+        for (const chart of view.charts)
+            chart.style = `width: ${half}px; height: ${Math.max(this._px(20), rest)}px; margin-top: ${this._px(4)}px;`;
+        this._zoom = 1;
+        page.set_size(width, height);
+        this._backdrop.set_size(width, height);
+        this._stack.set_size(width, height);
+    }
+
+    _ranking(parent, title, width, colors, key) {
+        const box = new St.BoxLayout({ vertical: true, style: `width: ${width}px;` }), rows = [];
+        box.add_actor(this._label(title, 12, INK_2));
+        for (let i = 0; i < ROWS; i++) {
+            const name = this._label(i ? " " : "讀取中…", 12, INK, `max-width: ${width - this._px(80)}px;`);
+            const value = this._label(" ", 12, INK_2);
+            const [track, fill] = this._bar(width, this._px(4), colors, this._px(2), `${key}:row${i}`);
+            track._shown = false;   // 有資料才出現
+            track.opacity = 0;
+            box.add_actor(this._row(name, value, 3));
+            box.add_actor(track);
+            rows.push({ name, value, track, fill });
+        }
+        parent.add_actor(box);
+        return rows;
+    }
+
+    // 把最新的數字填進目前有的頁面
+    _update() {
+        if (this._removed) return;
+        this._fill(this._views.small, false);
+        if (this._expanded) this._fill(this._views.large, true);
+    }
+
+    _fill(view, large) {
+        if (!view) return;
+        const now = this._now, known = now.cpu !== undefined;
+        const put = (label, text, alert = false) => {
+            if (!label) return;
+            if (!!label._alert !== alert) {
+                label._alert = alert;
+                label._normal = label._normal || label.style;
+                label.style = label._normal + (alert ? ` color: ${ALERT};` : "");
+            }
+            setText(label, (alert ? "⚠ " : "") + text);
+        };
+        put(view.uptime, `開機 ${formatUptime(now.uptime || 0)}`);
+        put(view.cpu, known ? `${Math.round(now.cpu)}%` : "—");
+        put(view.memory, large ? `${formatBytes(now.used, 1024)}　${Math.round(now.memory)}%` : `${Math.round(now.memory)}%`, now.memory >= 90);
+        put(view.heat, now.heat ? `${Math.round(now.heat)}°C` : "—", !!now.heat && now.heat >= this.hot);
+        const speed = n => large ? formatBytes(n) + "/s" : formatBytes(n).replace(" ", "").replace(/B$/, "");
+        put(view.network, known ? `↓ ${speed(now.down)}${large ? "　" : " "}↑ ${speed(now.up)}` : "—");
+        if (this._disk) {
+            const { size, free, used, percent } = this._disk;
+            put(view.disk, `${large ? `剩 ${formatBytes(free)}　` : ""}${Math.round(used / 1e9)} / ${Math.round(size / 1e9)} GB`, percent >= 90);
+            this._setBar(view.diskFill, percent);
+        }
+        view.charts.forEach(chart => chart.queue_repaint());
+        if (!large) return;
+
+        const stats = (name, format) => {
+            const values = this._history.map(point => point[name]).filter(value => value !== null);
+            if (!values.length) return " ";
+            return `平均 ${format(values.reduce((sum, n) => sum + n, 0) / values.length)} · 最高 ${format(Math.max(...values))}`;
+        };
+        const percent = n => `${Math.round(n)}%`;
+        put(view.cpuNote, stats("cpu", percent));
+        put(view.memoryNote, `共 ${formatBytes(now.total, 1024)}` + (now.swap ? ` · 置換空間用了 ${formatBytes(now.swap, 1024)}` : ""));
+        put(view.heatNote, now.heat ? stats("heat", n => `${Math.round(n)}°C`) : "找不到溫度感測器");
+        put(view.networkNote, known ? `最高 ↓ ${speed(Math.max(...this._history.map(p => p.down)))} · ↑ ${speed(Math.max(...this._history.map(p => p.up)))}` : " ");
+        if (!this._programs) return;
+        this._fillRows(view.cpuRows, this._programs.cpu, value => value < 1 ? "<1%" : percent(value), 100);
+        this._fillRows(view.memoryRows, this._programs.memory, value => formatBytes(value, 1024), now.total);
+    }
+
+    _fillRows(rows, items, format, full) {
+        rows.forEach(({ name, value, track, fill }, i) => {
+            const item = items[i];
+            setText(name, item ? item.name : " ");
+            setText(value, item ? format(item.value) : " ");
+            track._shown = !!item;
+            if (!this._timeline) track.opacity = item ? 255 : 0;
+            if (item) this._setBar(fill, item.value / full * 100);
+        });
+    }
+
+    // ---- 放大與縮回 ----
+
+    _workArea() {
+        const monitor = Main.layoutManager.findMonitorForActor(this.actor);
+        return global.workspace_manager.get_active_workspace().get_work_area_for_monitor(monitor.index);
+    }
+
+    _keepOnScreen(width, height) {
+        const area = this._workArea(), from = [this.actor.x, this.actor.y];
+        const to = [Math.max(area.x, Math.min(from[0], area.x + area.width - Math.round(width))),
+            Math.max(area.y, Math.min(from[1], area.y + area.height - Math.round(height)))];
+        if (to[0] === from[0] && to[1] === from[1]) return;
+        this.actor.set_position(...to);
+        this._home = { from, to };
+    }
+
+    _isAtHomeShift() {
+        return !!this._home && this.actor.x === this._home.to[0] && this.actor.y === this._home.to[1];
+    }
+
+    // 放大期間被拖走的話就留在新位置
+    _goHome() {
+        if (this._isAtHomeShift()) this.actor.set_position(...this._home.from);
+        this._home = null;
+    }
+
+    _expand() {
+        const [width, height] = this._small, area = this._workArea();
+        this._expandedZoom = Math.min(ZOOM, area.width / width, area.height / height);
+        this._expanded = true;
+        this._detail.show();        // 要先顯示，內容的高度才量得準
+        this._buildDetail();
+        this._startPrograms();
+        const [x, y] = [this.actor.x, this.actor.y];
+        this._keepOnScreen(width * this._expandedZoom, height * this._expandedZoom);
+        this.actor.get_parent().set_child_above_sibling(this.actor, null);
+        const scale = 1 / this._expandedZoom;
+        this._animate(this._frame, this._detail, [scale, x - this.actor.x, y - this.actor.y], [1, 0, 0], () => {
+            this._frame.hide();
+            this._update();
+        });
+    }
+
+    _collapse() {
+        this._frame.show();
+        const [homeX, homeY] = this._isAtHomeShift() ? this._home.from : [this.actor.x, this.actor.y];
+        const scale = 1 / this._expandedZoom;
+        this._animate(this._detail, this._frame, [1, 0, 0], [scale, homeX - this.actor.x, homeY - this.actor.y], () => this._finishCollapse());
+    }
+
+    _finishCollapse() {
+        this._stopMotion();
+        this._stopPrograms();
+        this._expanded = false;
+        this._views.large = null;
+        this._detail.hide();
+        this._detail.destroy_all_children();
+        this._backdrop.hide();
+        this._frame.show();
+        this._frame.set_scale(1, 1);
+        this.actor.remove_all_transitions();
+        this.actor.set({ scale_x: 1, scale_y: 1, translation_x: 0, translation_y: 0 });
+        this._stack.set_size(...this._small);
+        this._goHome();
+    }
+
+    // from 和 to 是整張卡片的 [縮放, 水平位移, 垂直位移]，相對於放大後的大小和位置
+    _animate(oldPage, newPage, from, to, done) {
+        const actor = this.actor, opening = newPage === this._detail;
+        // 小卡片跟著放大，這樣一開始和縮回的最後都和原本的畫面完全重疊
+        this._frame.set_scale(this._expandedZoom, this._expandedZoom);
+        // 小卡片可以半透明，放大後不行，所以墊一層會淡入淡出的底色
+        this._backdrop.show();
+        this._backdrop.opacity = opening ? 0 : 255;
+        this._ease(this._backdrop, { opacity: opening ? 255 : 0 });
+        this._move(oldPage, newPage);
+        const card = ([scale, x, y]) => ({ scale_x: scale, scale_y: scale, translation_x: x, translation_y: y });
+        actor.set(card(from));
+        this._ease(actor, card(to));
+        this._timeline = new Clutter.Timeline({ duration: Main.animations_enabled ? MOVE + STAGGER + 20 : 1 });
+        this._timeline.connect("completed", () => {
+            if (this._removed) return;
+            this._stopMotion();
+            this._frame.set_scale(1, 1);
+            actor.remove_all_transitions();
+            actor.set(card([1, 0, 0]));
+            done();
+            Main.layoutManager.updateChrome();      // 可點擊的範圍要跟著更新
+        });
+        // 和 Cinnamon 內建的動畫一樣，播放期間請它持續更新畫面
+        Meta.disable_unredirect_for_display(global.display);
+        global.begin_work();
+        this._timeline.start();
+    }
+
+    _stopMotion() {
+        if (!this._timeline) return;
+        this._timeline.stop();
+        this._timeline = null;
+        Meta.enable_unredirect_for_display(global.display);
+        global.end_work();
+    }
+
+    _ease(actor, props, delay = 0, duration = MOVE, mode = Clutter.AnimationMode.EASE_IN_OUT_CUBIC) {
+        actor.save_easing_state();
+        actor.set_easing_duration(Main.animations_enabled ? duration : 0);
+        actor.set_easing_delay(delay);
+        actor.set_easing_mode(mode);
+        actor.set(props);
+        actor.restore_easing_state();
+    }
+
+    // 標記兩頁之間相對應的元件：key 相同的會從舊位置移到新位置。
+    // kind：text 文字、box 方塊、track 裡面有填色的橫條
+    _tag(actor, kind, key) {
+        actor._motion = { kind, key };
+        return actor;
+    }
+
+    // 頁面上所有會動的元件，和它們現在的位置（以 _stack 為準）
+    _parts(page) {
+        const parts = [];
+        const walk = actor => {
+            const isText = actor instanceof St.Label;
+            if (!actor._motion && !isText) {
+                actor.get_children().forEach(walk);
+                return;
+            }
+            const { kind, key } = actor._motion || { kind: "text", key: null };
+            const { x1, y1, x2, y2 } = actor.get_allocation_box(), width = x2 - x1, height = y2 - y1;
+            if (!width || !height) return;
+            const corner = (x, y) => actor.apply_relative_transform_to_point(this._stack, new Graphene.Point3D({ x, y, z: 0 }));
+            const a = corner(0, 0), b = corner(width, height);
+            const part = { actor, kind, key, width, height, x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+            if (isText) part.font = actor.get_theme_node().get_font().get_size() * part.h / height;
+            if (kind === "track") {
+                part.fill = actor.get_child_at_index(0);
+                part.filled = part.fill.width * part.fill.scale_x / width;
+            }
+            parts.push(part);
+        };
+        walk(page);
+        return parts;
+    }
+
+    // 讓新頁的元件從舊頁相對應的位置出發
+    _move(oldPage, newPage) {
+        this._stack.get_allocation_box();       // 先排好版才有位置
+        const before = this._parts(oldPage), after = this._parts(newPage);
+        const byKey = {}, matched = new Set();
+        for (const part of before) if (part.key) byKey[part.key] = part;
+        const bottom = Math.max(1, ...after.map(part => part.y + part.h));
+        const rest = { translation_x: 0, translation_y: 0, scale_x: 1, scale_y: 1 };
+
+        for (const part of after) {
+            const { actor, kind } = part, unit = part.h / part.height;      // 小卡片本身有放大，位移要換算
+            const from = byKey[part.key], wave = STAGGER * Math.min(1, part.y / bottom);
+            const opacity = actor._shown === false ? 0 : 255;       // 還沒有資料的排行
+            if (from) {
+                matched.add(from);
+                actor.opacity = 255;
+                if (kind === "text") {
+                    // 文字以字級算比例，以左邊和垂直中心對齊
+                    const scale = from.font / part.font;
+                    actor.set({
+                        scale_x: scale, scale_y: scale,
+                        translation_x: (from.x - part.x) / unit,
+                        translation_y: (from.y + from.h / 2 - part.y - part.h * scale / 2) / unit,
+                    });
+                } else {
+                    actor.set({
+                        scale_x: from.w / part.w, scale_y: from.h / part.h,
+                        translation_x: (from.x - part.x) / unit, translation_y: (from.y - part.y) / unit,
+                    });
+                }
+                this._ease(actor, rest);
+            } else {
+                actor.set({ ...rest, translation_y: 30 / unit, opacity: 0 });
+                this._ease(actor, { ...rest, opacity }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
+            }
+            if (part.fill) {
+                part.fill.scale_x = from ? from.filled * part.width / part.fill.width : 0;
+                this._ease(part.fill, { scale_x: 1 }, from ? 0 : wave);
+            }
+        }
+        for (const part of before) {
+            if (matched.has(part)) part.actor.opacity = 0;
+            else this._ease(part.actor, { opacity: 0 }, 0, MOVE / 2);
+        }
+    }
+}
+
+function main(metadata, deskletId) {
+    return new SystemDesklet(metadata, deskletId);
+}
