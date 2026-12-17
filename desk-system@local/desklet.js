@@ -17,6 +17,8 @@ const GRID = 10;        // 組件寬高進位到這個的倍數，方便排版
 const POINTS = 60;      // 曲線上有幾個點
 const ROWS = 5;         // 程式排行列幾個，和 procs.py 一致
 const DISK_INTERVAL = 30;   // 磁碟空間幾秒查一次
+const BATTERY_INTERVAL = 5; // 電池幾秒查一次
+const BATTERY_LOW = 20;     // 剩多少 % 時提醒
 const MOVE = 450;       // 元件移動的動畫長度（毫秒）
 const STAGGER = 220;    // 依序出現的元件，最後一個比第一個晚多久（毫秒）
 const INK = "#efefef";
@@ -28,6 +30,7 @@ const CPU = ["#338ced", "#1d3350"];
 const MEMORY = ["#9887ef", "#2e2a45"];
 const HEAT = ["#e0703a", "#4a2a1a"];
 const NETWORK = ["#00a888", "#0d4036"];
+const BATTERY = ["#d55181", "#47202f"];
 const DISK = ["#9c9c9c", "#333333"];
 
 function read(path) {
@@ -62,7 +65,7 @@ function formatBytes(n, base = 1000) {
     return `${i >= 2 && n < 100 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
 
-function formatUptime(seconds) {
+function formatDuration(seconds) {
     const minutes = Math.floor(seconds / 60);
     const d = Math.floor(minutes / 1440), h = Math.floor(minutes % 1440 / 60), m = minutes % 60;
     if (d) return `${d} 天 ${h} 小時`;
@@ -92,6 +95,13 @@ function findSensor() {
     return null;
 }
 
+// 電腦本身的電池，不含滑鼠之類的周邊
+function findBatteries() {
+    const root = "/sys/class/power_supply";
+    return list(root).map(name => `${root}/${name}`).filter(path =>
+        read(`${path}/type`).trim() === "Battery" && read(`${path}/scope`).trim() !== "Device");
+}
+
 class SystemDesklet extends Desklet.Desklet {
     constructor(metadata, deskletId) {
         super(metadata, deskletId);
@@ -102,6 +112,10 @@ class SystemDesklet extends Desklet.Desklet {
         this._disk = null;
         this._diskAt = 0;
         this._sensor = findSensor();
+        this._batteries = findBatteries();
+        this._battery = null;
+        this._batteryAt = 0;
+        this._watts = [];       // 最近幾次的功率，平均後才拿來估時間
         this._proc = null;      // 放大時才執行的 procs.py
         this._programs = null;  // 它最新的結果
         this._zoom = 1;         // 正在畫的內容要放大幾倍
@@ -206,8 +220,59 @@ class SystemDesklet extends Desklet.Desklet {
             this._history.push({ cpu: now.cpu, memory: now.memory, heat: now.heat, down: now.down, up: now.up });
             if (this._history.length > POINTS) this._history.shift();
         }
+        if (this._batteries.length && (time - this._batteryAt >= BATTERY_INTERVAL || !this._battery)) this._readBattery(time);
         if (time - this._diskAt >= DISK_INTERVAL || !this._disk) this._readDisk(time);
         this._update();
+    }
+
+    // 電池要向硬體問，一次約 10 毫秒，所以在背景讀，桌面才不會頓
+    _readBattery(time) {
+        this._batteryAt = time;
+        const files = this._batteries.flatMap(path => [`${path}/uevent`, `${path}/charge_control_end_threshold`]);
+        const texts = [];
+        let waiting = files.length;
+        files.forEach((path, i) => Gio.File.new_for_path(path).load_contents_async(null, (file, result) => {
+            try {
+                texts[i] = ByteArray.toString(file.load_contents_finish(result)[1]);
+            } catch (e) {
+                texts[i] = "";      // 不是每台電腦都能設充電上限
+            }
+            if (--waiting || this._removed) return;
+            this._setBattery(this._batteries.map((_, n) => [texts[2 * n], texts[2 * n + 1]]));
+            this._update();
+        }));
+    }
+
+    _setBattery(batteries) {
+        const sum = { now: 0, full: 0, design: 0, watts: 0 };
+        let status = "", limit = 100;
+        for (const [text, threshold] of batteries) {
+            const values = {};
+            for (const match of text.matchAll(/^POWER_SUPPLY_(\w+)=(.*)$/gm)) values[match[1]] = match[2];
+            const number = name => Math.abs(Number(values[name])) || 0;
+            // 有的電池回報能量（µWh），有的回報電量（µAh），後者乘上電壓就一樣了
+            const energy = !!number("ENERGY_FULL"), volts = energy ? 1 : number("VOLTAGE_NOW") / 1e6;
+            const unit = energy ? "ENERGY" : "CHARGE";
+            sum.now += number(`${unit}_NOW`) * volts / 1e6;
+            sum.full += number(`${unit}_FULL`) * volts / 1e6;
+            sum.design += number(`${unit}_FULL_DESIGN`) * volts / 1e6;
+            sum.watts += number(energy ? "POWER_NOW" : "CURRENT_NOW") * volts / 1e6;
+            const state = values.STATUS || "";
+            if (!status || state === "Charging" || state === "Discharging") status = state;
+            limit = Number(threshold) || 100;
+        }
+        if (!sum.full) return;
+        if (!this._battery || this._battery.status !== status) this._watts = [];
+        this._watts.push(sum.watts);
+        if (this._watts.length > 12) this._watts.shift();
+        const watts = this._watts.reduce((total, n) => total + n, 0) / this._watts.length;
+        const left = status === "Charging" ? sum.full * limit / 100 - sum.now : sum.now;
+        this._battery = {
+            status, limit, watts,
+            percent: Math.min(100, sum.now / sum.full * 100),
+            health: sum.design ? Math.min(100, sum.full / sum.design * 100) : null,
+            seconds: watts > 0.1 && left > 0 ? left / watts * 3600 : null,
+        };
     }
 
     _readDisk(time) {
@@ -383,16 +448,7 @@ class SystemDesklet extends Desklet.Desklet {
         for (let i = 0; i < items.length; i += 2) {
             const line = new St.BoxLayout({ style: `margin-top: ${this._px(marginTop)}px;` });
             for (const [key, name, colors, series, range] of items.slice(i, i + 2)) {
-                const tile = new St.BoxLayout({ vertical: true, style: `width: ${width}px;` });
-                view[key] = this._tag(this._label("—", sizes[1], INK, "font-weight: bold;"), "text", `${key}:value`);
-                // 高度固定，有沒有中文字都一樣高，左右兩張圖才會對齊
-                const row = this._row(this._dotLabel(name, colors[0], sizes[0], key), view[key]);
-                row.style = `height: ${this._px(sizes[1] * 1.5)}px;`;
-                tile.add_actor(row);
-                if (sizes[2]) {
-                    view[key + "Note"] = this._label(" ", sizes[2], INK_2, `height: ${this._px(sizes[2] * 1.5)}px;`);
-                    tile.add_actor(view[key + "Note"]);
-                }
+                const tile = this._tile(view, key, name, colors, width, sizes);
                 const chart = this._chart(width, chartHeight, series, range, `${key}:chart`);
                 view.charts.push(chart);
                 tile.add_actor(chart);
@@ -403,12 +459,36 @@ class SystemDesklet extends Desklet.Desklet {
         }
     }
 
-    _diskRow(page, view, inner, sizes, height, marginTop) {
-        view.disk = this._tag(this._label("—", sizes[1], INK, "font-weight: bold;"), "text", "disk:value");
-        page.add_actor(this._row(this._dotLabel("磁碟", DISK[0], sizes[0], "disk"), view.disk, marginTop));
-        const [track, fill] = this._bar(inner, this._px(height), DISK, this._px(5), "disk:bar");
-        view.diskFill = fill;
-        page.add_actor(track);
+    // 電量和磁碟並排。沒有電池的電腦只有磁碟
+    _meters(page, view, inner, gap, sizes, height, marginTop) {
+        const meters = [["disk", "磁碟", DISK]];
+        if (this._batteries.length) meters.unshift(["battery", "電量", BATTERY]);
+        const width = meters.length > 1 ? Math.floor((inner - gap) / 2) : inner;
+        const line = new St.BoxLayout({ style: `margin-top: ${this._px(marginTop)}px;` });
+        meters.forEach(([key, name, colors], i) => {
+            if (i) line.add_actor(new St.Bin({ style: `width: ${inner - 2 * width}px;` }));
+            const tile = this._tile(view, key, name, colors, width, sizes);
+            const [track, fill] = this._bar(width, this._px(height), colors, this._px(4), `${key}:bar`);
+            view[key + "Fill"] = fill;
+            tile.add_actor(track);
+            line.add_actor(tile);
+        });
+        page.add_actor(line);
+    }
+
+    // 一格的標題、數字和說明
+    _tile(view, key, name, colors, width, sizes) {
+        const tile = new St.BoxLayout({ vertical: true, style: `width: ${width}px;` });
+        view[key] = this._tag(this._label("—", sizes[1], INK, "font-weight: bold;"), "text", `${key}:value`);
+        // 高度固定，有沒有中文字都一樣高，左右兩格才會對齊
+        const row = this._row(this._dotLabel(name, colors[0], sizes[0], key), view[key]);
+        row.style = `height: ${this._px(sizes[1] * 1.5)}px;`;
+        tile.add_actor(row);
+        if (sizes[2]) {
+            view[key + "Note"] = this._label(" ", sizes[2], INK_2, `height: ${this._px(sizes[2] * 1.5)}px;`);
+            tile.add_actor(view[key + "Note"]);
+        }
+        return tile;
     }
 
     _build() {
@@ -426,8 +506,8 @@ class SystemDesklet extends Desklet.Desklet {
         setStyle(padding, padding);
         view.uptime = this._tag(this._label(" ", 11, INK_2), "text", "uptime");
         page.add_actor(this._row(this._tag(this._label("系統狀態", 14, INK, "font-weight: bold;"), "text", "title"), view.uptime));
-        this._grid(page, view, inner, this._px(16), this._px(44), [12, 12, 0], 11);
-        this._diskRow(page, view, inner, [12, 12], 8, 12);
+        this._grid(page, view, inner, this._px(16), this._px(47), [12, 12, 0], 11);
+        this._meters(page, view, inner, this._px(16), [12, 12, 0], 8, 11);
         this._update();
 
         const [, height] = page.get_preferred_height(-1);
@@ -453,7 +533,7 @@ class SystemDesklet extends Desklet.Desklet {
         right.add_actor(this._label("✕", 18, INK_2, `margin-left: ${this._px(14)}px; font-weight: bold;`));
         page.add_actor(this._row(this._tag(this._label("系統狀態", 20, INK, "font-weight: bold;"), "text", "title"), right));
         this._grid(page, view, inner, this._px(28), 0, [14, 17, 11], 12);
-        this._diskRow(page, view, inner, [14, 14], 10, 14);
+        this._meters(page, view, inner, this._px(28), [14, 17, 11], 10, 12);
 
         const gap = this._px(28), half = Math.floor((inner - gap) / 2);
         const lists = new St.BoxLayout({ style: `margin-top: ${this._px(14)}px;` });
@@ -509,7 +589,7 @@ class SystemDesklet extends Desklet.Desklet {
             }
             setText(label, (alert ? "⚠ " : "") + text);
         };
-        put(view.uptime, `開機 ${formatUptime(now.uptime || 0)}`);
+        put(view.uptime, `開機 ${formatDuration(now.uptime || 0)}`);
         put(view.cpu, known ? `${Math.round(now.cpu)}%` : "—");
         put(view.memory, large ? `${formatBytes(now.used, 1024)}　${Math.round(now.memory)}%` : `${Math.round(now.memory)}%`, now.memory >= 90);
         put(view.heat, now.heat ? `${Math.round(now.heat)}°C` : "—", !!now.heat && now.heat >= this.hot);
@@ -517,8 +597,23 @@ class SystemDesklet extends Desklet.Desklet {
         put(view.network, known ? `↓ ${speed(now.down)}${large ? "　" : " "}↑ ${speed(now.up)}` : "—");
         if (this._disk) {
             const { size, free, used, percent } = this._disk;
-            put(view.disk, `${large ? `剩 ${formatBytes(free)}　` : ""}${Math.round(used / 1e9)} / ${Math.round(size / 1e9)} GB`, percent >= 90);
+            put(view.disk, `${Math.round(used / 1e9)} / ${Math.round(size / 1e9)} GB`, percent >= 90);
+            put(view.diskNote, `剩 ${formatBytes(free)} · 用了 ${Math.round(percent)}%`);
             this._setBar(view.diskFill, percent);
+        }
+        if (this._battery) {
+            const { status, limit, watts, percent, health, seconds } = this._battery;
+            const charging = status === "Charging", discharging = status === "Discharging";
+            put(view.battery, `${charging ? "⚡ " : ""}${Math.round(percent)}%`, discharging && percent <= BATTERY_LOW);
+            this._setBar(view.batteryFill, percent);
+            const time = seconds && formatDuration(seconds);
+            const notes = [];
+            if (charging) notes.push(time ? `${limit < 100 ? `充到 ${limit}% ` : "充飽"}還要 ${time}` : "充電中");
+            else if (discharging) notes.push(time ? `還能用 ${time}` : "使用電池");
+            else notes.push(status === "Full" ? "已充飽" : "已接電源，沒有在充電");
+            if ((charging || discharging) && watts > 0.1) notes.push(`${watts.toFixed(1)} W`);
+            if (health) notes.push(`健康度 ${Math.round(health)}%`);
+            put(view.batteryNote, notes.join(" · "));
         }
         view.charts.forEach(chart => chart.queue_repaint());
         if (!large) return;
