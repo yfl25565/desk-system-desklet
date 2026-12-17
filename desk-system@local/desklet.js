@@ -4,6 +4,8 @@ const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
 const Graphene = imports.gi.Graphene;
 const Meta = imports.gi.Meta;
+const Pango = imports.gi.Pango;
+const PangoCairo = imports.gi.PangoCairo;
 const St = imports.gi.St;
 const Desklet = imports.ui.desklet;
 const DeskletManager = imports.ui.deskletManager;
@@ -19,6 +21,8 @@ const ROWS = 5;         // 程式排行列幾個，和 procs.py 一致
 const DISK_INTERVAL = 30;   // 磁碟空間幾秒查一次
 const BATTERY_INTERVAL = 5; // 電池幾秒查一次
 const BATTERY_LOW = 20;     // 剩多少 % 時提醒
+const CHARGE_HOURS = 6;      // 電量曲線最多畫幾小時
+const CHARGE_HEIGHT = 100;   // 放大後，電量曲線那一段多高
 const MOVE = 450;       // 元件移動的動畫長度（毫秒）
 const STAGGER = 220;    // 依序出現的元件，最後一個比第一個晚多久（毫秒）
 const INK = "#efefef";
@@ -116,6 +120,7 @@ class SystemDesklet extends Desklet.Desklet {
         this._battery = null;
         this._batteryAt = 0;
         this._watts = [];       // 最近幾次的功率，平均後才拿來估時間
+        this._charge = [];      // 電量紀錄，由舊到新的 [時間（秒）, %]
         this._proc = null;      // 放大時才執行的 procs.py
         this._programs = null;  // 它最新的結果
         this._zoom = 1;         // 正在畫的內容要放大幾倍
@@ -149,6 +154,7 @@ class SystemDesklet extends Desklet.Desklet {
             return GLib.SOURCE_REMOVE;
         });
         this._build();
+        this._readCharge();
         this._restart();
     }
 
@@ -268,12 +274,37 @@ class SystemDesklet extends Desklet.Desklet {
         if (this._watts.length > 12) this._watts.shift();
         const watts = this._watts.reduce((total, n) => total + n, 0) / this._watts.length;
         const left = status === "Charging" ? sum.full * limit / 100 - sum.now : sum.now;
+        const percent = Math.min(100, sum.now / sum.full * 100);
         this._battery = {
             status, limit, watts,
-            percent: Math.min(100, sum.now / sum.full * 100),
+            percent,
             health: sum.design ? Math.min(100, sum.full / sum.design * 100) : null,
             seconds: watts > 0.1 && left > 0 ? left / watts * 3600 : null,
         };
+        const time = Date.now() / 1000, charge = this._charge;
+        if (!charge.length || time - charge[charge.length - 1][0] >= 60) charge.push([time, percent]);
+        while (charge.length > 1 && charge[1][0] < time - CHARGE_HOURS * 3600) charge.shift();
+    }
+
+    // 系統的電源服務（UPower）本來就會記錄電量，拿來補上組件啟動之前的部分
+    _readCharge() {
+        if (this._batteries.length !== 1) return;       // 它是每顆電池分開記的
+        const name = GLib.path_get_basename(this._batteries[0]).replace(/\W/g, "_");
+        Gio.DBus.system.call("org.freedesktop.UPower", `/org/freedesktop/UPower/devices/battery_${name}`,
+            "org.freedesktop.UPower.Device", "GetHistory", new GLib.Variant("(suu)", ["charge", CHARGE_HOURS * 3600, 300]),
+            null, Gio.DBusCallFlags.NONE, -1, null, (bus, result) => {
+                if (this._removed) return;
+                try {
+                    // 狀態 0 是服務剛啟動、還沒讀到電量時記的
+                    const past = bus.call_finish(result).deep_unpack()[0].filter(([, percent, state]) => state && percent)
+                        .map(([time, percent]) => [time, percent]).sort((a, b) => a[0] - b[0]);
+                    const first = this._charge.length ? this._charge[0][0] : Infinity;
+                    this._charge = past.filter(([time]) => time < first).concat(this._charge);
+                    this._update();
+                } catch (e) {
+                    // 沒有這個服務，就從現在開始記
+                }
+            });
     }
 
     _readDisk(time) {
@@ -397,38 +428,106 @@ class SystemDesklet extends Desklet.Desklet {
         return this._tag(area, "box", key);
     }
 
+    _setColor(cr, color, alpha = 1) {
+        const [, c] = Clutter.Color.from_string(color);
+        cr.setSourceRGBA(c.red / 255, c.green / 255, c.blue / 255, alpha);
+    }
+
     _draw(cr, w, h, stroke, series, [low, high]) {
-        const set = (color, alpha = 1) => {
-            const [, c] = Clutter.Color.from_string(color);
-            cr.setSourceRGBA(c.red / 255, c.green / 255, c.blue / 255, alpha);
-        };
-        cr.setLineWidth(1);
-        set(LINE);
-        cr.moveTo(0, h - 0.5);
-        cr.lineTo(w, h - 0.5);
-        cr.stroke();
+        this._baseline(cr, w, h);
         // 最新的在最右邊
-        const step = w / (POINTS - 1), top = stroke, rise = h - 1 - 2 * stroke, count = this._history.length;
-        cr.setLineWidth(stroke);
-        cr.setLineJoin(1);      // 圓角
+        const step = w / (POINTS - 1), count = this._history.length;
         for (const [name, color, filled] of series) {
             const points = this._history.map((point, i) => [w - (count - 1 - i) * step, point[name]])
                 .filter(([, value]) => value !== null)
-                .map(([x, value]) => [x, top + rise * (1 - Math.max(0, Math.min(1, (value - low) / (high - low))))]);
-            if (points.length < 2) continue;
-            const trace = () => points.forEach(([x, y]) => cr.lineTo(x, y));
-            if (filled) {
-                trace();
-                cr.lineTo(points[points.length - 1][0], h - 1);
-                cr.lineTo(points[0][0], h - 1);
-                cr.closePath();
-                set(color, 0.22);
-                cr.fill();
-            }
-            trace();
-            set(color);
-            cr.stroke();
+                .map(([x, value]) => [x, (value - low) / (high - low)]);
+            this._curve(cr, h, stroke, points, color, filled);
         }
+    }
+
+    _baseline(cr, w, h) {
+        cr.setLineWidth(1);
+        this._setColor(cr, LINE);
+        cr.moveTo(0, h - 0.5);
+        cr.lineTo(w, h - 0.5);
+        cr.stroke();
+    }
+
+    // points 是 [水平位置, 0 到 1 的高度]
+    _curve(cr, h, stroke, points, color, filled) {
+        if (points.length < 2) return;
+        const rise = h - 1 - 2 * stroke;
+        const trace = () => points.forEach(([x, part]) => cr.lineTo(x, stroke + rise * (1 - Math.max(0, Math.min(1, part)))));
+        cr.setLineWidth(stroke);
+        cr.setLineJoin(1);      // 圓角
+        if (filled) {
+            trace();
+            cr.lineTo(points[points.length - 1][0], h - 1);
+            cr.lineTo(points[0][0], h - 1);
+            cr.closePath();
+            this._setColor(cr, color, 0.22);
+            cr.fill();
+        }
+        trace();
+        this._setColor(cr, color);
+        cr.stroke();
+    }
+
+    // 電量曲線的時間軸：[一格幾小時, 共幾格]。紀錄越長，一格代表的時間越長
+    _chargeAxis() {
+        const hours = this._charge.length ? Math.min(CHARGE_HOURS, (Date.now() / 1000 - this._charge[0][0]) / 3600) : 0;
+        const unit = hours <= 1 ? 0.1 : hours <= 2 ? 0.2 : 0.5;
+        return [unit, Math.max(Math.round(1 / unit), Math.ceil(hours / unit - 0.01))];
+    }
+
+    // 電量曲線，下面標時間
+    _chargeChart(width, height) {
+        const size = this._px(11), area = new St.DrawingArea({
+            style: `width: ${width}px; height: ${height}px; margin-top: ${this._px(4)}px; font-size: ${size}px;`,
+        });
+        const stroke = Math.max(1, this._px(1.4)), axis = Math.round(size * 1.6);
+        area.connect("repaint", () => {
+            const cr = area.get_context(), [w, full] = area.get_surface_size();
+            this._drawCharge(cr, w, full - axis, stroke, area.get_theme_node().get_font());
+            cr.$dispose();
+        });
+        return this._tag(area, "box", "battery:history");
+    }
+
+    _drawCharge(cr, w, h, stroke, font) {
+        const [unit, count] = this._chargeAxis(), step = w / count;
+        const layout = PangoCairo.create_layout(cr);
+        layout.set_font_description(font);
+        const base = h + Math.round(font.get_size() / Pango.SCALE * 1.2);
+        let edge = -1;      // 上一個標籤的右邊，會疊到的就不寫
+        const write = (i, text) => {
+            layout.set_text(text, -1);
+            const [length] = layout.get_pixel_size(), x = Math.max(0, Math.min(w - length, i * step - length / 2));
+            if (x < edge) return;
+            this._setColor(cr, INK_2);
+            cr.moveTo(Math.round(x), base - layout.get_baseline() / Pango.SCALE);     // 數字和中文的高度不同，以基線對齊
+            PangoCairo.show_layout(cr, layout);
+            edge = x + length + stroke * 6;
+        };
+        cr.setLineWidth(1);
+        this._setColor(cr, LINE);
+        for (let i = 0; i < count; i++) {
+            const x = Math.round(i * step) + 0.5;
+            cr.moveTo(x, 0);
+            cr.lineTo(x, h);
+        }
+        cr.stroke();
+        for (let i = 0; i < count; i++) write(i, `${parseFloat(((count - i) * unit).toFixed(1))}${i ? "" : " 小時前"}`);
+        write(count, "現在");
+
+        this._baseline(cr, w, h);
+        if (!this._battery) return;
+        const now = Date.now() / 1000;
+        const points = [...this._charge, [now, this._battery.percent]]
+            .map(([time, percent]) => [w - (now - time) / 3600 / unit * step, percent / 100]);
+        cr.rectangle(0, 0, w, h);
+        cr.clip();
+        this._curve(cr, h, stroke, points, BATTERY[0], true);
     }
 
     // 四項的 [代號, 名稱, 顏色, 曲線, 範圍]
@@ -520,7 +619,7 @@ class SystemDesklet extends Desklet.Desklet {
 
     _buildDetail() {
         const page = this._detail, view = this._views.large = { charts: [] };
-        const [width, height] = this._small.map(length => Math.round(length * this._expandedZoom));
+        const [width, height] = this._largeSize();
         page.destroy_all_children();
         page.set_size(-1, -1);      // 取消固定大小，才量得到內容的高度
         this._zoom = this._expandedZoom / ZOOM;     // 螢幕放不下兩倍時，內容也一起縮
@@ -535,6 +634,15 @@ class SystemDesklet extends Desklet.Desklet {
         page.add_actor(this._row(this._tag(this._label("系統狀態", 20, INK, "font-weight: bold;"), "text", "title"), right));
         this._grid(page, view, inner, this._px(28), 0, [14, 17, 11], 12);
         this._meters(page, view, inner, this._px(28), [14, 17, 11], 10, 12);
+
+        if (this._batteries.length) {
+            view.charge = this._label(" ", 12, INK_2);
+            view.chargeRange = this._label(" ", 12, INK_2);
+            const row = this._row(view.charge, view.chargeRange, 12);
+            page.add_actor(row);
+            view.chargeChart = this._chargeChart(inner, this._px(CHARGE_HEIGHT - 12 - 18 - 4));
+            page.add_actor(view.chargeChart);
+        }
 
         const gap = this._px(28), half = Math.floor((inner - gap) / 2);
         const lists = new St.BoxLayout({ style: `margin-top: ${this._px(14)}px;` });
@@ -622,6 +730,11 @@ class SystemDesklet extends Desklet.Desklet {
         view.charts.forEach(chart => chart.queue_repaint());
         if (!large) return;
 
+        if (view.chargeChart && this._battery && this._charge.length) {
+            put(view.charge, `電量變化（每格 ${this._chargeAxis()[0]} 小時）`);
+            put(view.chargeRange, `${Math.round(this._charge[0][1])}% → ${Math.round(this._battery.percent)}%`);
+            view.chargeChart.queue_repaint();
+        }
         const stats = (name, format) => {
             const values = this._history.map(point => point[name]).filter(value => value !== null);
             if (!values.length) return " ";
@@ -688,15 +801,23 @@ class SystemDesklet extends Desklet.Desklet {
         this._home = null;
     }
 
+    // 放大後的 [寬, 高]。有電池的話，比小卡片等比例放大再高一些
+    _largeSize() {
+        const [width, height] = this._small, extra = this._batteries.length ? CHARGE_HEIGHT * this.scale / ZOOM : 0;
+        return [width, height + extra].map(length => Math.round(length * this._expandedZoom));
+    }
+
     _expand() {
-        const [width, height] = this._small, area = this._workArea();
+        const area = this._workArea();
+        this._expandedZoom = 1;
+        const [width, height] = this._largeSize();
         this._expandedZoom = Math.min(ZOOM, area.width / width, area.height / height);
         this._expanded = true;
         this._detail.show();        // 要先顯示，內容的高度才量得準
         this._buildDetail();
         this._startPrograms();
         const [x, y] = [this.actor.x, this.actor.y];
-        this._keepOnScreen(width * this._expandedZoom, height * this._expandedZoom);
+        this._keepOnScreen(...this._largeSize());
         this.actor.get_parent().set_child_above_sibling(this.actor, null);
         const scale = 1 / this._expandedZoom;
         this._animate(this._frame, this._detail, [scale, x - this.actor.x, y - this.actor.y], [1, 0, 0], () => {
@@ -736,8 +857,10 @@ class SystemDesklet extends Desklet.Desklet {
         this._frame.set_scale(this._expandedZoom, this._expandedZoom);
         // 小卡片可以半透明，放大後不行，所以墊一層會淡入淡出的底色
         this._backdrop.show();
-        this._backdrop.opacity = opening ? 0 : 255;
-        this._ease(this._backdrop, { opacity: opening ? 255 : 0 });
+        // 放大頁可能比小卡片的比例高，底色的高度要從小卡片的開始長
+        const short = this._small[1] * this._expandedZoom / this._largeSize()[1];
+        this._backdrop.set({ opacity: opening ? 0 : 255, scale_y: opening ? short : 1 });
+        this._ease(this._backdrop, { opacity: opening ? 255 : 0, scale_y: opening ? 1 : short });
         this._move(oldPage, newPage);
         const card = ([scale, x, y]) => ({ scale_x: scale, scale_y: scale, translation_x: x, translation_y: y });
         actor.set(card(from));
