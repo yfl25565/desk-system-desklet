@@ -555,13 +555,16 @@ class SystemDesklet extends Desklet.Desklet {
 
     _ranking(parent, title, width, colors, key) {
         const box = new St.BoxLayout({ vertical: true, style: `width: ${width}px;` }), rows = [];
-        box.add_actor(this._label(title, 12, INK_2));
+        rows.loading = this._label("讀取中…", 12, INK_2);
+        box.add_actor(this._row(this._label(title, 12, INK_2), rows.loading));
         for (let i = 0; i < ROWS; i++) {
-            const name = this._label(i ? " " : "讀取中…", 12, INK, `max-width: ${width - this._px(80)}px;`);
+            const name = this._label(" ", 12, INK, `max-width: ${width - this._px(80)}px;`);
             const value = this._label(" ", 12, INK_2);
             const [track, fill] = this._bar(width, this._px(4), colors, this._px(2), `${key}:row${i}`);
-            track._shown = false;   // 有資料才出現
-            track.opacity = 0;
+            for (const actor of [name, value, track]) {
+                actor._shown = false;       // 有資料才出現
+                actor.opacity = 0;
+            }
             box.add_actor(this._row(name, value, 3));
             box.add_actor(track);
             rows.push({ name, value, track, fill });
@@ -628,19 +631,33 @@ class SystemDesklet extends Desklet.Desklet {
         put(view.memoryNote, `共 ${formatBytes(now.total, 1024)}` + (now.swap ? ` · 置換空間用了 ${formatBytes(now.swap, 1024)}` : ""));
         put(view.heatNote, now.heat ? stats("heat", n => `${Math.round(n)}°C`) : "找不到溫度感測器");
         put(view.networkNote, known ? `最高 ↓ ${speed(Math.max(...this._history.map(p => p.down)))} · ↑ ${speed(Math.max(...this._history.map(p => p.up)))}` : " ");
-        if (!this._programs) return;
+        if (!this._programs || this._timeline) return;     // 放大的動畫播完再出現
         this._fillRows(view.cpuRows, this._programs.cpu, value => value < 1 ? "<1%" : percent(value), 100);
         this._fillRows(view.memoryRows, this._programs.memory, value => formatBytes(value, 1024), now.total);
     }
 
     _fillRows(rows, items, format, full) {
+        if (rows.loading._shown !== false) {
+            rows.loading._shown = false;
+            this._ease(rows.loading, { opacity: 0 }, 0, MOVE / 2);
+        }
         rows.forEach(({ name, value, track, fill }, i) => {
-            const item = items[i];
-            setText(name, item ? item.name : " ");
-            setText(value, item ? format(item.value) : " ");
-            track._shown = !!item;
-            if (!this._timeline) track.opacity = item ? 255 : 0;
-            if (item) this._setBar(fill, item.value / full * 100);
+            const item = items[i], isNew = item && !track._shown, wave = STAGGER * i / ROWS;
+            if (item) {
+                setText(name, item.name);
+                setText(value, format(item.value));
+                this._setBar(fill, item.value / full * 100);
+            }
+            if (!!item === track._shown) return;
+            // 第一次有資料：由上往下依序淡入，橫條從 0 長出來
+            for (const actor of [name, value, track]) {
+                actor._shown = !!item;
+                if (isNew) actor.translation_y = this._px(10);
+                this._ease(actor, { opacity: item ? 255 : 0, translation_y: 0 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
+            }
+            if (!isNew) return;
+            fill.scale_x = 0;
+            this._ease(fill, { scale_x: 1 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
         });
     }
 
