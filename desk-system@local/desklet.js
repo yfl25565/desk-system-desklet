@@ -17,7 +17,7 @@ const PADDING = 14;
 const ZOOM = 2;         // 點一下放大幾倍
 const GRID = 10;        // 組件寬高進位到這個的倍數，方便排版
 const POINTS = 60;      // 曲線上有幾個點
-const PROGRAMS = 8;     // 程式清單列幾個，和 procs.py 一致
+const ROWS = 5;         // 程式排行列幾個，和 procs.py 一致
 const DISK_INTERVAL = 30;   // 磁碟空間幾秒查一次
 const BATTERY_INTERVAL = 5; // 電池幾秒查一次
 const BATTERY_LOW = 20;     // 剩多少 % 時提醒
@@ -100,51 +100,6 @@ function findSensor() {
 }
 
 // 各核心目前頻率的檔案。核心很多時平均挑 8 個，讀取才不會拖慢桌面
-// 所有溫度感測器：[名稱, °C]，CPU 排前面
-const SENSOR_NAMES = { coretemp: "CPU", k10temp: "CPU", zenpower: "CPU", acpitz: "主機板（ACPI）", nvme: "SSD",
-    thinkpad: "ThinkPad 控制器", amdgpu: "顯示卡", nouveau: "顯示卡", radeon: "顯示卡" };
-function readTemperatures() {
-    const found = [];
-    for (const dir of list("/sys/class/hwmon")) {
-        const path = `/sys/class/hwmon/${dir}`, device = read(`${path}/name`).trim();
-        let group = SENSOR_NAMES[device] || device;
-        if (device.startsWith("pch_")) group = "晶片組";
-        else if (device.startsWith("iwlwifi")) group = "Wi-Fi 網卡";
-        for (const file of list(path)) {
-            const match = file.match(/^temp(\d+)_input$/);
-            if (!match) continue;
-            const celsius = Number(read(`${path}/${file}`)) / 1000;
-            if (!(celsius > 0)) continue;       // 讀不到或沒有接的
-            let label = read(`${path}/temp${match[1]}_label`).trim()
-                .replace(/^Package id \d+$/, "整體").replace(/^Core (\d+)$/, "核心 $1").replace(/^Sensor (\d+)$/, "感測器 $1")
-                .replace(/^Composite$/, "整體").replace(/^Tctl$/, "整體");
-            if (group === label) label = "";
-            // 排序：CPU 先，同一組裡「整體」先
-            found.push([label ? `${group} · ${label}` : group, celsius, [group === "CPU" ? 0 : 1, group, label === "整體" ? 0 : 1, label]]);
-        }
-    }
-    const compare = (a, b) => a[0] - b[0] || a[1].localeCompare(b[1]) || a[2] - b[2] || a[3].localeCompare(b[3], undefined, { numeric: true });
-    return found.sort((a, b) => compare(a[2], b[2])).map(([name, celsius]) => [name, celsius]);
-}
-
-const isWireless = name => GLib.file_test(`/sys/class/net/${name}/wireless`, GLib.FileTest.EXISTS);
-const isPhysical = name => GLib.file_test(`/sys/class/net/${name}/device`, GLib.FileTest.EXISTS);
-
-function linkName(name) {
-    if (isWireless(name)) return `Wi-Fi（${name}）`;
-    if (isPhysical(name)) return `有線網路（${name}）`;
-    if (/^(tailscale|wg|tun|tap|ppp|zt)/.test(name)) return `VPN（${name}）`;
-    if (/^(docker|br-|virbr|veth|vmnet|vboxnet)/.test(name)) return `虛擬網路（${name}）`;
-    return name;
-}
-
-const linkOrder = name => isWireless(name) ? 0 : isPhysical(name) ? 1 : 2;
-
-function linkState(name) {
-    const state = read(`/sys/class/net/${name}/operstate`).trim();
-    return state === "up" ? "已連線" : state === "down" ? "未連線" : "使用中";
-}
-
 function findClocks() {
     const root = "/sys/devices/system/cpu";
     const files = list(root).filter(name => /^cpu\d+$/.test(name)).sort((a, b) => a.slice(3) - b.slice(3))
@@ -178,8 +133,6 @@ class SystemDesklet extends Desklet.Desklet {
         this._charge = [];      // 電量紀錄，由舊到新的 [時間（秒）, %]
         this._proc = null;      // 放大時才執行的 procs.py
         this._programs = null;  // 它最新的結果
-        this._links = {};       // 每張網路卡的 {down, up, received, sent}
-        this._listKey = null;   // 正在看哪一格的清單
         this._zoom = 1;         // 正在畫的內容要放大幾倍
         this._small = [0, 0];   // 縮回時的 [寬, 高]
         this._expanded = false;
@@ -199,8 +152,7 @@ class SystemDesklet extends Desklet.Desklet {
         this._backdrop = new St.Widget({ visible: false });
         this._frame = new St.BoxLayout({ vertical: true });                     // 小卡片
         this._detail = new St.BoxLayout({ vertical: true, visible: false });    // 放大頁
-        this._list = new St.BoxLayout({ vertical: true, visible: false });     // 點方格後的清單頁
-        for (const layer of [this._backdrop, this._frame, this._detail, this._list]) this._stack.add_actor(layer);
+        for (const layer of [this._backdrop, this._frame, this._detail]) this._stack.add_actor(layer);
         this.setContent(this._stack);
     }
 
@@ -221,7 +173,7 @@ class SystemDesklet extends Desklet.Desklet {
         if (this._timer) GLib.source_remove(this._timer);
         this._timer = 0;
         this._stopMotion();
-        this._dropList();
+        this._stopPrograms();
         this.actor.remove_all_transitions();
         this._goHome();
         // 重新載入時，新組件會比這裡先登記好設定；finalize 會把它一起刪掉，所以要放回去
@@ -231,25 +183,10 @@ class SystemDesklet extends Desklet.Desklet {
         if (current !== this.settings) registered[this.settings.instanceId] = current;
     }
 
-    // 小卡片點一下放大。放大後點 CPU、記憶體、溫度或網路的方格跳出清單，再點一下收起；點其他地方縮回
-    on_desklet_clicked(event) {
+    on_desklet_clicked() {
         if (this._timeline) return;
-        if (!this._expanded) {
-            this._expand();
-            return;
-        }
-        if (this._listKey) {
-            this._hideList();
-            return;
-        }
-        const [x, y] = event ? event.get_coords() : [-1, -1];
-        const tiles = this._views.large ? Object.entries(this._views.large.tiles) : [];
-        const hit = tiles.find(([, tile]) => {
-            const [left, top] = tile.get_transformed_position(), [width, height] = tile.get_transformed_size();
-            return x >= left && x < left + width && y >= top && y < top + height;
-        });
-        if (hit) this._showList(hit[0]);
-        else this._collapse();
+        if (this._expanded) this._collapse();
+        else this._expand();
     }
 
     // ---- 資料 ----
@@ -272,14 +209,11 @@ class SystemDesklet extends Desklet.Desklet {
         const counters = { time, busy: 0, all: cpu.reduce((sum, n) => sum + n, 0), down: 0, up: 0 };
         counters.busy = counters.all - cpu[3] - cpu[4];     // 扣掉閒置和等硬碟
 
-        // 總網速只算真的網路卡，VPN 和虛擬網路的流量最後也會經過它們
-        counters.links = {};
+        // 只算真的網路卡，VPN 和虛擬網路的流量最後也會經過它們
         for (const line of read("/proc/net/dev").split("\n").slice(2)) {
-            const [rawName, rest] = line.split(":"), name = rawName.trim();
-            if (!rest || name === "lo") continue;
+            const [name, rest] = line.split(":");
+            if (!rest || !GLib.file_test(`/sys/class/net/${name.trim()}/device`, GLib.FileTest.EXISTS)) continue;
             const fields = rest.trim().split(/\s+/).map(Number);
-            counters.links[name] = [fields[0], fields[8]];
-            if (!GLib.file_test(`/sys/class/net/${name}/device`, GLib.FileTest.EXISTS)) continue;
             counters.down += fields[0];
             counters.up += fields[8];
         }
@@ -303,16 +237,6 @@ class SystemDesklet extends Desklet.Desklet {
             // 網路卡拔掉時累計值會變小
             now.down = Math.max(0, counters.down - last.down) / (time - last.time);
             now.up = Math.max(0, counters.up - last.up) / (time - last.time);
-            const seconds = time - last.time, links = {};
-            for (const [name, [received, sent]] of Object.entries(counters.links)) {
-                const old = last.links && last.links[name];
-                links[name] = {
-                    received, sent,
-                    down: old ? Math.max(0, received - old[0]) / seconds : 0,
-                    up: old ? Math.max(0, sent - old[1]) / seconds : 0,
-                };
-            }
-            this._links = links;
             this._history.push({ cpu: now.cpu, memory: now.memory, heat: now.heat, down: now.down, up: now.up });
             if (this._history.length > POINTS) this._history.shift();
         }
@@ -494,7 +418,6 @@ class SystemDesklet extends Desklet.Desklet {
 
     // 數字變了，橫條就滑到新的長度
     _setBar(fill, percent) {
-        if (!fill) return;      // 這一頁沒有這條
         const [least, full] = fill._range, old = fill.width * fill.scale_x;
         const width = Math.max(least, Math.round(full * Math.min(100, percent) / 100));
         if (fill._width === width) return;
@@ -642,7 +565,6 @@ class SystemDesklet extends Desklet.Desklet {
                 const chart = this._chart(width, chartHeight, series, range, `${key}:chart`);
                 view.charts.push(chart);
                 tile.add_actor(chart);
-                if (view.tiles) view.tiles[key] = tile;     // 只有這四格可以點
                 line.add_actor(tile);
                 if (key === items[i][0]) line.add_actor(new St.Bin({ style: `width: ${inner - 2 * width}px;` }));
             }
@@ -709,7 +631,7 @@ class SystemDesklet extends Desklet.Desklet {
     }
 
     _buildDetail() {
-        const page = this._detail, view = this._views.large = { charts: [], tiles: {} };
+        const page = this._detail, view = this._views.large = { charts: [] };
         const [width, height] = this._largeSize();
         page.destroy_all_children();
         page.set_size(-1, -1);      // 取消固定大小，才量得到內容的高度
@@ -736,10 +658,11 @@ class SystemDesklet extends Desklet.Desklet {
         }
 
         const gap = this._px(28), half = Math.floor((inner - gap) / 2);
-        // 只有可以點的四格才加提示
-        for (const key of ["cpu", "memory", "heat", "network"]) view.tiles[key].track_hover = view.tiles[key].reactive = true;
-        view.hint = this._tag(this._label("點 CPU、記憶體、溫度或網路看詳細", 11, INK_2, `margin-top: ${this._px(10)}px;`), "text", "hint");
-        page.add_actor(view.hint);
+        const lists = new St.BoxLayout({ style: `margin-top: ${this._px(14)}px;` });
+        view.cpuRows = this._ranking(lists, "最吃 CPU 的程式", half, CPU, "cpu");
+        lists.add_actor(new St.Bin({ style: `width: ${inner - 2 * half}px;` }));
+        view.memoryRows = this._ranking(lists, "最吃記憶體的程式", half, MEMORY, "memory");
+        page.add_actor(lists);
 
         // 先填好內容，圖表再用掉剩下的高度
         this._update();
@@ -752,16 +675,31 @@ class SystemDesklet extends Desklet.Desklet {
         this._stack.set_size(width, height);
     }
 
+    _ranking(parent, title, width, colors, key) {
+        const box = new St.BoxLayout({ vertical: true, style: `width: ${width}px;` }), rows = [];
+        rows.loading = this._label("讀取中…", 12, INK_2);
+        box.add_actor(this._row(this._label(title, 12, INK_2), rows.loading));
+        for (let i = 0; i < ROWS; i++) {
+            const name = this._label(" ", 12, INK, `max-width: ${width - this._px(80)}px;`);
+            const value = this._label(" ", 12, INK_2);
+            const [track, fill] = this._bar(width, this._px(4), colors, this._px(2), `${key}:row${i}`);
+            for (const actor of [name, value, track]) {
+                actor._shown = false;       // 有資料才出現
+                actor.opacity = 0;
+            }
+            box.add_actor(this._row(name, value, 3));
+            box.add_actor(track);
+            rows.push({ name, value, track, fill });
+        }
+        parent.add_actor(box);
+        return rows;
+    }
+
     // 把最新的數字填進目前有的頁面
     _update() {
         if (this._removed) return;
         this._fill(this._views.small, false);
-        if (!this._expanded) return;
-        this._fill(this._views.large, true);
-        if (this._views.list) {
-            this._fill(this._views.list, true);
-            this._fillList(this._views.list);
-        }
+        if (this._expanded) this._fill(this._views.large, true);
     }
 
     _fill(view, large) {
@@ -823,182 +761,33 @@ class SystemDesklet extends Desklet.Desklet {
         put(view.memoryNote, `共 ${formatBytes(now.total, 1024)}` + (now.swap ? ` · 置換空間用了 ${formatBytes(now.swap, 1024)}` : ""));
         put(view.heatNote, now.heat ? stats("heat", n => `${Math.round(n)}°C`) : "找不到溫度感測器");
         put(view.networkNote, known ? `最高 ↓ ${speed(Math.max(...this._history.map(p => p.down)))} · ↑ ${speed(Math.max(...this._history.map(p => p.up)))}` : " ");
+        if (!this._programs || this._closing) return;
+        this._fillRows(view.cpuRows, this._programs.cpu, value => value < 1 ? "<1%" : percent(value), 100);
+        this._fillRows(view.memoryRows, this._programs.memory, value => formatBytes(value, 1024), now.total);
     }
 
-    // ---- 點方格後的清單頁 ----
-
-    // 換頁：兩頁相對應的元件從舊位置移到新位置，其他的依序淡入
-    _switch(oldPage, newPage, done) {
-        newPage.show();
-        this._move(oldPage, newPage);
-        this._timeline = new Clutter.Timeline({ duration: Main.animations_enabled ? MOVE + STAGGER + 20 : 1 });
-        this._timeline.connect("completed", () => {
-            if (this._removed) return;
-            this._stopMotion();
-            oldPage.hide();
-            done();
-        });
-        Meta.disable_unredirect_for_display(global.display);
-        global.begin_work();
-        this._timeline.start();
-    }
-
-    _showList(key) {
-        this._listKey = key;
-        if (key === "cpu" || key === "memory") this._startPrograms();
-        this._list.show();      // 要先顯示，內容的高度才量得準
-        this._buildList(key);
-        this._switch(this._detail, this._list, () => {});
-    }
-
-    _hideList() {
-        this._switch(this._list, this._detail, () => this._dropList());
-    }
-
-    _dropList() {
-        this._stopPrograms();
-        this._listKey = null;
-        this._views.list = null;
-        this._list.hide();
-        this._list.destroy_all_children();
-    }
-
-    // 上面是放大的那一格，下面是清單
-    _buildList(key) {
-        const page = this._list, view = this._views.list = { charts: [], key, parts: [] };
-        const [width, height] = this._largeSize();
-        page.destroy_all_children();
-        page.set_size(-1, -1);
-        this._zoom = this._expandedZoom / ZOOM;
-        const padding = this._px(PADDING * ZOOM), inner = width - 2 * padding;
-        page.style = `padding: ${padding}px;`;
-        view.width = inner;
-
-        const right = new St.BoxLayout();
-        view.uptime = this._tag(this._label(" ", 12, INK_2), "text", "uptime");
-        right.add_actor(view.uptime);
-        right.add_actor(this._label("✕", 18, INK_2, `margin-left: ${this._px(14)}px; font-weight: bold;`));
-        page.add_actor(this._row(this._tag(this._label("系統狀態", 20, INK, "font-weight: bold;"), "text", "title"), right));
-
-        const [, name, colors, series, range] = this._items().find(item => item[0] === key);
-        view.colors = colors;
-        view[key] = this._tag(this._label("—", 22, INK, "font-weight: bold;"), "text", `${key}:value`);
-        const head = this._row(this._dotLabel(name, colors[0], 17, key), view[key], 12);
-        head.style += ` height: ${this._px(33)}px;`;
-        page.add_actor(head);
-        view[key + "Note"] = this._label(" ", 12, INK_2);
-        page.add_actor(view[key + "Note"]);
-        const chart = this._chart(inner, this._px(60), series, range, `${key}:chart`);
-        view.charts.push(chart);
-        page.add_actor(chart);
-
-        const titles = { cpu: "最吃 CPU 的程式", memory: "最吃記憶體的程式", heat: "所有溫度感測器", network: "所有網路連線" };
-        const notes = {
-            cpu: "同一個程式的多個行程合併計算，100% 是所有核心全滿",
-            memory: "扣掉和其他程式共用的部分",
-            heat: `超過 ${this.hot}°C 會變成黃色`,
-            network: "總網速只算實體網卡；VPN 的流量也會經過它們",
-        };
-        view.status = this._label(" ", 12, INK_2);
-        page.add_actor(this._row(this._label(titles[key], 14, INK, "font-weight: bold;"), view.status, 16));
-        page.add_actor(this._label(notes[key], 11, INK_2, `margin-top: ${this._px(2)}px;`));
-        view.rows = new St.BoxLayout({ vertical: true });
-        page.add_actor(view.rows);
-        this._buildRows(view, this._listItems(key));
-
-        // 圖表用掉剩下的高度
-        this._fill(view, true);
-        this._fillList(view);
-        const rest = height - page.get_preferred_height(width)[1];
-        chart.style = `width: ${inner}px; height: ${Math.max(this._px(30), Math.min(this._px(120), this._px(60) + rest - this._px(10)))}px;` +
-            `margin-top: ${this._px(6)}px;`;
-        this._zoom = 1;
-        page.set_size(width, height);
-    }
-
-    // 每一列先排好；程式還沒讀到時先隱藏，讀到再依序出現
-    _buildRows(view, items) {
-        view.rows.destroy_all_children();
-        view.parts = [];
-        const key = view.key, count = items ? items.length : PROGRAMS, width = view.width;
-        if (items && !items.length) {
-            view.rows.add_actor(this._label(key === "heat" ? "找不到溫度感測器" : "沒有資料", 13, INK_2, `margin-top: ${this._px(12)}px;`));
-            return;
+    _fillRows(rows, items, format, full) {
+        if (rows.loading._shown !== false) {
+            rows.loading._shown = false;
+            this._ease(rows.loading, { opacity: 0 }, 0, MOVE / 2);
         }
-        for (let i = 0; i < count; i++) {
-            const item = items && items[i], part = { actors: [] };
-            part.name = this._label(" ", 13, INK, `max-width: ${width - this._px(key === "network" ? 230 : 110)}px;`);
-            part.value = this._label(" ", 13, INK_2, "font-weight: bold;");
-            view.rows.add_actor(this._row(part.name, part.value, count > 8 ? 6 : 10));     // 列多時排緊一點
-            part.actors.push(part.name, part.value);
-            if (key === "network") {
-                part.note = this._label(" ", 11, INK_2, `margin-top: ${this._px(2)}px;`);
-                view.rows.add_actor(part.note);
-                part.actors.push(part.note);
-            } else {
-                const alert = item && item[4];
-                [part.track, part.fill] = this._bar(width, this._px(4), alert ? [ALERT, "#4a3a12"] : view.colors, this._px(4), `list:${i}`);
-                view.rows.add_actor(part.track);
-                part.actors.push(part.track);
+        rows.forEach(({ name, value, track, fill }, i) => {
+            const item = items[i], isNew = item && !track._shown, wave = STAGGER * i / ROWS;
+            if (item) {
+                setText(name, item.name);
+                setText(value, format(item.value));
+                this._setBar(fill, item.value / full * 100);
             }
-            part.shown = !!item;
-            if (!item) for (const actor of part.actors) {
-                actor._shown = false;
-                actor.opacity = 0;
-            }
-            view.parts.push(part);
-        }
-    }
-
-    // 清單的每一列：[名稱, 數值, 說明（可以沒有）, 橫條的 %（可以沒有）, 要不要警示]
-    _listItems(key) {
-        const percent = n => `${Math.round(n)}%`;
-        if (key === "cpu" || key === "memory") {
-            if (!this._programs) return null;
-            return this._programs[key].map(({ name, value }) => key === "cpu"
-                ? [name, value < 1 ? "<1%" : percent(value), null, value]
-                : [name, formatBytes(value, 1024), null, value / this._now.total * 100]);
-        }
-        if (key === "heat") return readTemperatures().map(([name, celsius]) =>
-            [name, `${Math.round(celsius)}°C`, null, celsius, celsius >= this.hot]);
-        return Object.entries(this._links).sort(([a], [b]) => linkOrder(a) - linkOrder(b)).map(([name, link]) =>
-            [linkName(name), `↓ ${formatBytes(link.down)}/s　↑ ${formatBytes(link.up)}/s`,
-                `${linkState(name)} · 開機後收到 ${formatBytes(link.received)}，送出 ${formatBytes(link.sent)}`]);
-    }
-
-    _fillList(view) {
-        const key = view.key, items = this._listItems(key), isPrograms = key === "cpu" || key === "memory";
-        setText(view.status, items ? " " : "讀取中…");
-        if (!items) return;
-        // 感測器或網卡變多變少，就重排
-        if (!isPrograms && items.length !== view.parts.length) {
-            this._zoom = this._expandedZoom / ZOOM;
-            this._buildRows(view, items);
-            this._zoom = 1;
-        }
-        view.parts.forEach((part, i) => {
-            const item = items[i];
-            if (!item) return;
-            const [name, value, note, share, alert] = item;
-            const color = alert ? ALERT : INK;
-            part.name.style = part.name.style.replace(/color: [^;]+;/, `color: ${color};`);
-            setText(part.name, (alert ? "⚠ " : "") + name);
-            setText(part.value, value);
-            if (part.note) setText(part.note, note);
-            if (part.fill) this._setBar(part.fill, share);
-            if (part.shown || this._timeline) return;
+            if (!!item === track._shown) return;
             // 第一次有資料：由上往下依序淡入，橫條從 0 長出來
-            part.shown = true;
-            const wave = STAGGER * i / PROGRAMS;
-            for (const actor of part.actors) {
-                actor._shown = true;
-                actor.translation_y = this._px(10);
-                this._ease(actor, { opacity: 255, translation_y: 0 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
+            for (const actor of [name, value, track]) {
+                actor._shown = !!item;
+                if (isNew) actor.set({ opacity: 0, translation_y: this._px(10) });      // 也停掉放大時的動畫
+                this._ease(actor, { opacity: item ? 255 : 0, translation_y: 0 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
             }
-            if (part.fill) {
-                part.fill.scale_x = 0;
-                this._ease(part.fill, { scale_x: 1 }, wave);
-            }
+            if (!isNew) return;
+            fill.scale_x = 0;
+            this._ease(fill, { scale_x: 1 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
         });
     }
 
@@ -1042,6 +831,7 @@ class SystemDesklet extends Desklet.Desklet {
         this._expanded = true;
         this._detail.show();        // 要先顯示，內容的高度才量得準
         this._buildDetail();
+        this._startPrograms();
         const [x, y] = [this.actor.x, this.actor.y];
         this._keepOnScreen(...this._largeSize());
         this.actor.get_parent().set_child_above_sibling(this.actor, null);
@@ -1061,7 +851,7 @@ class SystemDesklet extends Desklet.Desklet {
 
     _finishCollapse() {
         this._stopMotion();
-        this._dropList();
+        this._stopPrograms();
         this._expanded = false;
         this._views.large = null;
         this._detail.hide();
@@ -1169,7 +959,7 @@ class SystemDesklet extends Desklet.Desklet {
         for (const part of after) {
             const { actor, kind } = part, unit = part.h / part.height;      // 小卡片本身有放大，位移要換算
             const from = byKey[part.key], wave = STAGGER * Math.min(1, part.y / bottom);
-            const opacity = actor._shown === false ? 0 : 255;       // 還沒有資料的列
+            const opacity = actor._shown === false ? 0 : 255;       // 還沒有資料的排行
             if (from) {
                 matched.add(from);
                 actor.opacity = 255;
