@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-TOP = 5
+TOP = 8
 PAGE = os.sysconf("SC_PAGE_SIZE")
 # 這些只是用來執行別的程式，要顯示它執行的是什麼
 RUNNERS = re.compile(r"(python|node|perl|ruby|bash|dash|sh|gjs|cjs|java)[\d.]*$")
