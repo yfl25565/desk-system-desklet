@@ -1083,12 +1083,15 @@ class SystemDesklet extends Desklet.Desklet {
         const before = this._parts(oldPage), after = this._parts(newPage);
         const byKey = {}, matched = new Set();
         for (const part of before) if (part.key) byKey[part.key] = part;
+        // 放大時，底色從小卡片的寬度往右拉開；右邊那一欄等底色拉過去再出現
+        const edge = newPage === this._detail ? this._small[0] * this._expandedZoom - 1 : Infinity;
         const bottom = Math.max(1, ...after.map(part => part.y + part.h));
         const rest = { translation_x: 0, translation_y: 0, scale_x: 1, scale_y: 1 };
 
         for (const part of after) {
             const { actor, kind } = part, unit = part.h / part.height;      // 小卡片本身有放大，位移要換算
-            const from = byKey[part.key], wave = STAGGER * Math.min(1, part.y / bottom);
+            const from = byKey[part.key];
+            const wave = part.x >= edge ? STAGGER + 20 : STAGGER * Math.min(1, part.y / bottom);
             const opacity = actor._shown === false ? 0 : 255;       // 還沒有資料的排行
             if (from) {
                 matched.add(from);
