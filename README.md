@@ -1,5 +1,7 @@
 # 系統狀態桌面組件
 
+> **已經搬到 [desk-widgets](https://github.com/yfl25565/desk-widgets/tree/main/cinnamon/system)**，和其他組件、其他桌面的版本放在一起。這個 repo 不再更新。
+
 在 Cinnamon 桌面上顯示 CPU、記憶體、溫度、網速、電量和磁碟空間。
 
 ## 功能
